@@ -23,9 +23,36 @@ account using `ADMIN_PASSWORD`; changing that environment variable later does
 not reset an existing admin password. Keep the Render database and disk
 attached when redeploying so records and uploads remain available.
 
-Uploads accept images and videos and are limited to 90 MB per request. Video
-uploads automatically save a poster thumbnail for the worker profile,
-portfolio, and admin previews.
+Uploads accept images and videos and are limited to 90 MB per request. When
+Cloudinary is configured, worker and portfolio photos upload directly from the
+admin's browser to Cloudinary, so image bytes and image transformations do not
+consume Render request time or CPU. Cloudinary serves responsive AVIF/WebP
+variants where supported, with automatic quality and width-based variants.
+Video uploads continue to use the existing upload flow and are not played or
+downloaded on the homepage; they load only when opened.
+
+### Configure external image storage
+
+1. Create a Cloudinary account and copy its `CLOUDINARY_URL` from the
+   Cloudinary dashboard.
+2. In Render, add `CLOUDINARY_URL` as a private environment variable. Do not
+   commit it or put it in browser-side code. Alternatively, set
+   `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
+3. Deploy. The admin image uploader will then use signed, direct-to-Cloudinary
+   uploads. Existing local files continue to work until migrated.
+4. Back up the database and existing upload directory. With the application
+   environment and existing uploads available, run
+   `python scripts/migrate_images_to_cloudinary.py`. The command migrates
+   worker and portfolio photos incrementally, stores the Cloudinary references
+   in the existing records, and deliberately leaves every local original in
+   place.
+5. Verify the migrated profiles and images on desktop and mobile before
+   considering any separate archival or removal of the originals.
+
+The migration command is safe to rerun: already-migrated records are skipped
+and deterministic Cloudinary IDs are used for each record. It migrates worker
+photos, portfolio photos, and existing video poster images, but does not
+migrate portfolio video files.
 
 ## Run locally
 

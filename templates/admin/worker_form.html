@@ -41,7 +41,10 @@
   </div>
 
   <div class="panel" style="margin-top:0;">
-    <form action="{{ url_for('edit_worker', worker_id=worker.id) if worker else url_for('add_worker') }}" method="POST" enctype="multipart/form-data">
+    <form id="worker-form" action="{{ url_for('edit_worker', worker_id=worker.id) if worker else url_for('add_worker') }}" method="POST" enctype="multipart/form-data">
+      <input type="hidden" name="cloudinary_photo" value="">
+      <input type="hidden" name="cloudinary_portfolio_images" value="[]">
+      <input type="hidden" name="cloudinary_video_thumbnails" value="[]">
       <div class="form-grid">
         <div class="field">
           <label>Full name</label>
@@ -171,6 +174,38 @@ document.addEventListener('DOMContentLoaded', function(){
   let thumbnailRequest = 0;
   const selectedPortfolioFiles = [];
   const selectedPortfolioThumbnails = [];
+  const cloudinaryCloudName = {{ cloudinary_cloud_name|tojson }};
+  const photoInput = document.querySelector('input[name="photo"]');
+  const cloudinaryPhotoInput = document.querySelector('input[name="cloudinary_photo"]');
+  const cloudinaryPortfolioInput = document.querySelector('input[name="cloudinary_portfolio_images"]');
+  const cloudinaryVideoThumbnailsInput = document.querySelector('input[name="cloudinary_video_thumbnails"]');
+  let cloudinarySubmissionReady = false;
+
+  async function uploadImageToCloudinary(file, kind){
+    const signatureResponse = await fetch('{{ url_for("create_cloudinary_signature") }}', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      credentials: 'same-origin',
+      body: JSON.stringify({kind: kind})
+    });
+    const signature = await signatureResponse.json();
+    if(!signatureResponse.ok) throw new Error(signature.error || 'Could not prepare the image upload.');
+
+    const body = new FormData();
+    body.append('file', file);
+    body.append('api_key', signature.api_key);
+    body.append('timestamp', signature.timestamp);
+    body.append('signature', signature.signature);
+    body.append('folder', signature.folder);
+    body.append('public_id', signature.public_id);
+    const response = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloud_name)}/image/upload`, {
+      method: 'POST',
+      body: body
+    });
+    const result = await response.json();
+    if(!response.ok) throw new Error(result.error?.message || 'Image upload to Cloudinary failed.');
+    return {public_id: result.public_id, secure_url: result.secure_url};
+  }
 
   function isVideoFile(file){
     return file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
@@ -262,6 +297,60 @@ document.addEventListener('DOMContentLoaded', function(){
     {% if worker %}
     const newFiles = Array.from(files);
     fileInput.value = '';
+    if(cloudinaryCloudName){
+      const imageFiles = newFiles.filter(file => !isVideoFile(file));
+      const videoFiles = newFiles.filter(isVideoFile);
+      if(submitButton) submitButton.disabled = true;
+      if(addBtn) addBtn.disabled = true;
+      const form = new FormData();
+      videoFiles.forEach(file => form.append('files', file));
+      const uploadRequest = Promise.all(imageFiles.map(file => uploadImageToCloudinary(file, 'portfolio')));
+      const thumbnailsRequest = createThumbnails(videoFiles);
+      Promise.all([uploadRequest, thumbnailsRequest])
+        .then(async ([images, thumbnails]) => {
+          const remoteThumbnails = await Promise.all(thumbnails.map(async ({index, file}) => ({
+            index: index,
+            ...await uploadImageToCloudinary(file, 'portfolio')
+          })));
+          form.append('cloudinary_images', JSON.stringify({images: images}));
+          form.append('cloudinary_video_thumbnails', JSON.stringify(remoteThumbnails));
+          const response = await fetch('{{ url_for("upload_portfolio_items", worker_id=worker.id) }}', {
+            method: 'POST',
+            body: form,
+            credentials: 'same-origin'
+          });
+          const data = await response.json();
+          if(!response.ok) throw new Error(data.error || `Upload failed (${response.status})`);
+          return data;
+        })
+        .then(data => {
+          data.items.forEach(item => {
+            const div = document.createElement('div');
+            div.className = 'thumb-item';
+            let inner = item.type === 'video'
+              ? `<video controls playsinline preload="none" ${item.thumbnail_url ? `poster="${item.thumbnail_url}"` : ''} class="thumb-video"><source src="${item.url}" type="${item.mime_type}"></video>`
+              : `<img src="${item.thumbnail_url || item.url}" ${item.srcset ? `srcset="${item.srcset}"` : ''} alt="Portfolio item" loading="lazy">`;
+            inner += `<button type="submit" form="delete-portfolio-${item.id}" class="thumb-remove" title="Remove" onclick="return confirm('Remove this portfolio item?');">×</button>`;
+            inner += `<div style="margin-top:0.45rem; display:block;"><input type="text" name="portfolio_caption_${item.id}" value="" placeholder="Caption (optional)" style="width:100%; padding:0.35rem 0.5rem; font-size:0.78rem; border-radius:8px; border:1px solid var(--line-strong);"><div style="margin-top:0.3rem; text-align:right;"><button type="submit" class="btn-ghost" style="padding:0.25rem 0.6rem; font-size:0.78rem;">Save caption</button></div></div>`;
+            div.innerHTML = inner;
+            if(thumbManager) thumbManager.appendChild(div);
+            const deleteForm = document.createElement('form');
+            deleteForm.id = `delete-portfolio-${item.id}`;
+            deleteForm.action = `/admin/portfolio/${item.id}/delete`;
+            deleteForm.method = 'POST';
+            formElement.after(deleteForm);
+          });
+        })
+        .catch(error => {
+          console.error(error);
+          alert(error.message || 'Could not upload portfolio media. Please try again.');
+        })
+        .finally(() => {
+          if(submitButton) submitButton.disabled = false;
+          if(addBtn) addBtn.disabled = false;
+        });
+      return;
+    }
     const form = new FormData();
     newFiles.forEach(file => form.append('files', file));
     const uploadRequest = fetch('{{ url_for("upload_portfolio_items", worker_id=worker.id) }}', {
@@ -376,21 +465,73 @@ document.addEventListener('DOMContentLoaded', function(){
     fileInput.addEventListener('change', function(e){ uploadFiles(e.target.files); });
   }
 
-  {% if not worker %}
   formElement.addEventListener('submit', async function(event){
-    if(!generatingThumbnails) return;
+    if(cloudinarySubmissionReady) return;
+    if(!cloudinaryCloudName){
+      if(!generatingThumbnails) return;
+      event.preventDefault();
+      const submitter = event.submitter;
+      submitButton.disabled = true;
+      await thumbnailGeneration;
+      submitButton.disabled = false;
+      formElement.requestSubmit(submitter || undefined);
+      return;
+    }
     event.preventDefault();
     const submitter = event.submitter;
     submitButton.disabled = true;
-    await thumbnailGeneration;
-    submitButton.disabled = false;
-    if(submitter){
-      formElement.requestSubmit(submitter);
-    } else {
-      formElement.requestSubmit();
+    try {
+      await thumbnailGeneration;
+      const photo = photoInput.files[0];
+      if(photo){
+        const uploadedPhoto = await uploadImageToCloudinary(photo, 'artisan');
+        cloudinaryPhotoInput.value = JSON.stringify(uploadedPhoto);
+        photoInput.value = '';
+      }
+
+      {% if not worker %}
+      const videos = [];
+      const videoOriginalIndexes = [];
+      const imageAssets = [];
+      for(let index = 0; index < selectedPortfolioFiles.length; index += 1){
+        const file = selectedPortfolioFiles[index];
+        if(isVideoFile(file)){
+          videoOriginalIndexes.push(index);
+          videos.push(file);
+        } else {
+          imageAssets.push(uploadImageToCloudinary(file, 'portfolio'));
+        }
+      }
+      cloudinaryPortfolioInput.value = JSON.stringify(await Promise.all(imageAssets));
+      if(videos.length){
+        const transfer = new DataTransfer();
+        videos.forEach(file => transfer.items.add(file));
+        fileInput.files = transfer.files;
+        const thumbnailsByOriginalIndex = new Map(
+          selectedPortfolioThumbnails.map(({index, file}) => [index, file])
+        );
+        const remoteThumbnails = await Promise.all(videoOriginalIndexes.map(async (originalIndex, videoIndex) => {
+          const thumbnail = thumbnailsByOriginalIndex.get(originalIndex);
+          if(!thumbnail) return null;
+          return {
+            index: videoIndex,
+            ...await uploadImageToCloudinary(thumbnail, 'portfolio')
+          };
+        }));
+        cloudinaryVideoThumbnailsInput.value = JSON.stringify(remoteThumbnails.filter(Boolean));
+        thumbnailInputs.replaceChildren();
+      } else {
+        fileInput.value = '';
+      }
+      {% endif %}
+      cloudinarySubmissionReady = true;
+      formElement.requestSubmit(submitter || undefined);
+    } catch(error) {
+      console.error(error);
+      alert(error.message || 'Could not upload images. Please try again.');
+      submitButton.disabled = false;
     }
   });
-  {% endif %}
 
 });
 </script>

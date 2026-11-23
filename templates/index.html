@@ -55,12 +55,16 @@
     {% endif %}
   {% endwith %}
 
+  {% set photo_priority = namespace(used=false) %}
   <div class="grid">
     {% for worker in workers %}
     <div class="pro-card">
       <div class="pro-photo-wrap">
         {% if worker.photo_url %}
-          <img src="{{ worker.photo_url }}" alt="{{ worker.name }}">
+          <img src="{{ worker.photo_card_url }}" alt="{{ worker.name }}"
+               {% if worker.photo_srcset %}srcset="{{ worker.photo_srcset }}" sizes="(max-width: 640px) 42vw, 220px"{% endif %}
+               {% if not photo_priority.used %}fetchpriority="high" loading="eager"{% set photo_priority.used = true %}{% else %}loading="lazy"{% endif %}
+               decoding="async">
         {% else %}
           <div class="pro-avatar-fallback">{{ worker.initials }}</div>
         {% endif %}
@@ -84,11 +88,12 @@
           {% for img in worker.portfolio_images[:3] %}
             {% if img.file_type == 'video' %}
               <div class="video-thumb">
-                {% if img.thumbnail_url %}<img src="{{ img.thumbnail_url }}" alt="">{% endif %}
+                {% if img.thumbnail_url %}<img src="{{ img.thumbnail_url }}" alt="" loading="lazy" decoding="async">{% endif %}
                 <span>Video</span>
               </div>
             {% else %}
-              <img src="{{ img.url }}" alt="Portfolio">
+              <img src="{{ img.card_url }}" {% if img.srcset %}srcset="{{ img.srcset }}" sizes="100px"{% endif %}
+                   alt="Portfolio" loading="lazy" decoding="async">
             {% endif %}
           {% endfor %}
           {% if worker.portfolio_images|length > 3 %}
@@ -171,11 +176,20 @@ function openPortfolio(workerId, name) {
         }
         return `
           <div class="portfolio-media-card">
-            <img src="${esc(img.url)}" alt="${esc(img.caption || 'Portfolio photo')}">
+            <img src="${esc(img.thumbnail_url || img.url)}" data-full-src="${esc(img.url)}"
+                 ${img.srcset ? `srcset="${esc(img.srcset)}"` : ''}
+                 sizes="(max-width: 640px) 85vw, 640px" loading="lazy" decoding="async"
+                 alt="${esc(img.caption || 'Portfolio photo')}">
             ${img.caption ? `<p class="portfolio-caption">${esc(img.caption)}</p>` : ''}
           </div>
         `;
       }).join('');
+      gallery.querySelectorAll('img[data-full-src]').forEach(image => {
+        image.addEventListener('click', () => {
+          image.src = image.dataset.fullSrc;
+          image.removeAttribute('srcset');
+        }, {once: true});
+      });
       gallery.scrollLeft = 0;
     });
 }

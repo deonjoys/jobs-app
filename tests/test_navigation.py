@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import sys
@@ -7,6 +8,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from app import app, db, Booking, Worker, PortfolioImage
 import app as app_module
+import scripts.migrate_images_to_cloudinary as migration_module
 
 
 def test_home_page_hides_admin_link_for_guests():
@@ -106,7 +108,10 @@ def test_video_portfolio_uses_play_preview_and_browser_mime_type():
         assert 'preload="auto"' in html
 
         home = client.get('/')
-        assert 'src="/uploads/portfolio/sample-thumbnail.jpg"' in home.get_data(as_text=True)
+        home_html = home.get_data(as_text=True)
+        assert 'src="/uploads/portfolio/sample-thumbnail.jpg"' in home_html
+        initial_markup = re.sub(r'<script\b[^>]*>.*?</script>', '', home_html, flags=re.S)
+        assert '<video' not in initial_markup
 
         portfolio = client.get(f'/api/worker/{worker_id}/portfolio')
         assert portfolio.json['images'][0]['mime_type'] == 'video/quicktime'
@@ -400,3 +405,145 @@ def test_invalid_worker_form_returns_validation_error_instead_of_500():
             },
         )
         assert response.status_code == 400
+
+
+def test_cloudinary_worker_images_are_stored_and_delivered_responsively(monkeypatch):
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    artisan_id = 'job_s/artisans/' + ('a' * 32)
+    portfolio_id = 'job_s/portfolio/' + ('b' * 32)
+
+    with app.test_client() as client:
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+        with client.session_transaction() as session:
+            session['is_admin'] = True
+
+        signature = client.post('/admin/cloudinary-signature', json={'kind': 'artisan'})
+        assert signature.status_code == 200
+        assert signature.json['cloud_name'] == 'test-cloud'
+        assert signature.json['folder'] == 'job_s/artisans'
+        assert signature.json['api_key'] == 'test-key'
+        assert len(signature.json['signature']) == 40
+        assert 'test-secret' not in signature.get_data(as_text=True)
+
+        response = client.post('/admin/workers/new', data={
+            'name': 'Jane Smith',
+            'trade': 'Plumber',
+            'phone': '+233200000000',
+            'experience_years': '5',
+            'status': 'Available',
+            'cloudinary_photo': json.dumps({
+                'public_id': artisan_id,
+                'secure_url': f'https://res.cloudinary.com/test-cloud/image/upload/v1/{artisan_id}.jpg',
+            }),
+            'cloudinary_portfolio_images': json.dumps([{
+                'public_id': portfolio_id,
+                'secure_url': f'https://res.cloudinary.com/test-cloud/image/upload/v1/{portfolio_id}.jpg',
+            }]),
+        })
+        assert response.status_code == 302
+        with app.app_context():
+            worker = Worker.query.one()
+            image = PortfolioImage.query.one()
+            assert worker.photo_cloudinary_public_id == artisan_id
+            assert image.cloudinary_public_id == portfolio_id
+            assert '/f_auto,q_auto,w_800,c_limit/' in worker.photo_url
+            assert '400w' in worker.photo_srcset
+            assert '/f_auto,q_auto,w_1600,c_limit/' in image.url
+            assert '320w' in image.srcset
+
+        homepage = client.get('/')
+        assert homepage.status_code == 200
+        html = homepage.get_data(as_text=True)
+        assert 'fetchpriority="high" loading="eager"' in html
+        assert 'f_auto,q_auto,w_400,c_limit' in html
+
+
+def test_video_poster_can_upload_directly_to_cloudinary(tmp_path, monkeypatch):
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+    monkeypatch.setattr(app_module, 'PORTFOLIO_DIR', str(tmp_path))
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    poster_id = 'job_s/portfolio/' + ('c' * 32)
+
+    with app.test_client() as client:
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+            worker = Worker(
+                name='Jane Smith',
+                trade='Plumber',
+                phone='+233200000000',
+                experience_years=5,
+            )
+            db.session.add(worker)
+            db.session.commit()
+            worker_id = worker.id
+        with client.session_transaction() as session:
+            session['is_admin'] = True
+
+        response = client.post(
+            f'/admin/workers/{worker_id}/upload',
+            data={
+                'files': (io.BytesIO(b'video data'), 'clip.mp4'),
+                'cloudinary_video_thumbnails': json.dumps([{
+                    'index': 0,
+                    'public_id': poster_id,
+                    'secure_url': f'https://res.cloudinary.com/test-cloud/image/upload/v1/{poster_id}.jpg',
+                }]),
+            },
+            content_type='multipart/form-data',
+        )
+        assert response.status_code == 200
+        assert response.json['items'][0]['thumbnail_url'].endswith(
+            f'/f_auto,q_auto,w_320,c_limit/{poster_id}'
+        )
+        with app.app_context():
+            image = PortfolioImage.query.one()
+            assert image.thumbnail_cloudinary_public_id == poster_id
+
+
+def test_existing_image_migration_sends_signed_multipart_without_deleting_source(tmp_path, monkeypatch):
+    source = tmp_path / 'source.jpg'
+    source.write_bytes(b'original image bytes')
+    monkeypatch.setenv('CLOUDINARY_CLOUD_NAME', 'test-cloud')
+    monkeypatch.setenv('CLOUDINARY_API_KEY', 'test-key')
+    monkeypatch.setenv('CLOUDINARY_API_SECRET', 'test-secret')
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({
+                'public_id': 'job_s/portfolio/deterministic-id',
+                'secure_url': 'https://res.cloudinary.com/test-cloud/image/upload/v1/job_s/portfolio/deterministic-id.jpg',
+            }).encode('utf-8')
+
+    def fake_urlopen(request, timeout):
+        captured['body'] = request.data
+        captured['timeout'] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(migration_module, 'urlopen', fake_urlopen)
+    result = migration_module.upload_image(
+        str(source),
+        'job_s/portfolio',
+        'deterministic-id',
+    )
+    assert result['public_id'].endswith('deterministic-id')
+    assert b'name="signature"' in captured['body']
+    assert b'original image bytes' in captured['body']
+    assert captured['timeout'] == 120
+    assert source.read_bytes() == b'original image bytes'

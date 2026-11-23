@@ -1,6 +1,10 @@
 import os
 import uuid
 import json
+import hashlib
+import re
+import time
+from urllib.parse import quote, unquote, urlsplit
 from datetime import date
 from flask import Flask, abort, render_template, request, redirect, url_for, flash, jsonify, session, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
@@ -99,7 +103,11 @@ db = SQLAlchemy(app)
 
 @app.context_processor
 def inject_user_context():
-    return {'is_admin': session.get('is_admin', False)}
+    cloud_name, _, _ = cloudinary_credentials()
+    return {
+        'is_admin': session.get('is_admin', False),
+        'cloudinary_cloud_name': cloud_name if cloudinary_is_configured() else None,
+    }
 
 
 @app.before_request
@@ -123,6 +131,8 @@ class Worker(db.Model):
     availability = db.Column(db.Text, nullable=True)
     status = db.Column(db.String(20), default='Available')
     photo_filename = db.Column(db.String(255), nullable=True)
+    photo_cloudinary_public_id = db.Column(db.String(255), nullable=True)
+    photo_cloudinary_url = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
     portfolio_images = db.relationship(
@@ -131,9 +141,23 @@ class Worker(db.Model):
 
     @property
     def photo_url(self):
+        if self.photo_cloudinary_public_id:
+            return cloudinary_image_url(self.photo_cloudinary_public_id, 800) or self.photo_cloudinary_url
         if self.photo_filename:
             return uploaded_file_url('workers', self.photo_filename)
         return None
+
+    @property
+    def photo_card_url(self):
+        if self.photo_cloudinary_public_id:
+            return cloudinary_image_url(self.photo_cloudinary_public_id, 400) or self.photo_cloudinary_url
+        return self.photo_url
+
+    @property
+    def photo_srcset(self):
+        if not self.photo_cloudinary_public_id:
+            return None
+        return responsive_image_srcset(self.photo_cloudinary_public_id, (400, 800, 1200))
 
     @property
     def phone_call_url(self):
@@ -165,20 +189,47 @@ class PortfolioImage(db.Model):
     worker_id = db.Column(db.Integer, db.ForeignKey('workers.id'), nullable=False)
     filename = db.Column(db.String(255), nullable=False)
     thumbnail_filename = db.Column(db.String(255), nullable=True)
+    cloudinary_public_id = db.Column(db.String(255), nullable=True)
+    cloudinary_url = db.Column(db.Text, nullable=True)
+    thumbnail_cloudinary_public_id = db.Column(db.String(255), nullable=True)
+    thumbnail_cloudinary_url = db.Column(db.Text, nullable=True)
     caption = db.Column(db.String(150), nullable=True)
 
     @property
     def url(self):
+        if self.cloudinary_public_id:
+            return cloudinary_image_url(self.cloudinary_public_id, 1600) or self.cloudinary_url
         return uploaded_file_url('portfolio', self.filename)
 
     @property
     def thumbnail_url(self):
+        if self.thumbnail_cloudinary_public_id:
+            return (
+                cloudinary_image_url(self.thumbnail_cloudinary_public_id, 320)
+                or self.thumbnail_cloudinary_url
+            )
+        if self.cloudinary_public_id:
+            return cloudinary_image_url(self.cloudinary_public_id, 320) or self.cloudinary_url
         if self.thumbnail_filename:
             return uploaded_file_url('portfolio', self.thumbnail_filename)
         return None
 
     @property
+    def card_url(self):
+        if self.cloudinary_public_id:
+            return cloudinary_image_url(self.cloudinary_public_id, 640) or self.cloudinary_url
+        return self.url
+
+    @property
+    def srcset(self):
+        if not self.cloudinary_public_id:
+            return None
+        return responsive_image_srcset(self.cloudinary_public_id, (320, 640, 960, 1600))
+
+    @property
     def file_type(self):
+        if self.cloudinary_public_id:
+            return 'image'
         ext = self.filename.rsplit('.', 1)[1].lower() if '.' in self.filename else ''
         return 'video' if ext in VIDEO_EXT else 'image'
 
@@ -208,6 +259,142 @@ class Booking(db.Model):
 
 
 # ---------- Helpers ----------
+def cloudinary_credentials():
+    cloud_name = os.getenv('CLOUDINARY_CLOUD_NAME')
+    api_key = os.getenv('CLOUDINARY_API_KEY')
+    api_secret = os.getenv('CLOUDINARY_API_SECRET')
+    cloudinary_url = os.getenv('CLOUDINARY_URL')
+    if cloudinary_url:
+        parsed = urlsplit(cloudinary_url)
+        if parsed.scheme != 'cloudinary' or not parsed.hostname or not parsed.username or not parsed.password:
+            raise RuntimeError('CLOUDINARY_URL must use cloudinary://API_KEY:API_SECRET@CLOUD_NAME.')
+        cloud_name = parsed.hostname
+        api_key = unquote(parsed.username)
+        api_secret = unquote(parsed.password)
+    return cloud_name, api_key, api_secret
+
+
+def cloudinary_is_configured():
+    return all(cloudinary_credentials())
+
+
+def cloudinary_image_url(public_id, width):
+    cloud_name, _, _ = cloudinary_credentials()
+    if not cloud_name:
+        return None
+    encoded_public_id = quote(public_id, safe='/')
+    return (
+        f'https://res.cloudinary.com/{cloud_name}/image/upload/'
+        f'f_auto,q_auto,w_{width},c_limit/{encoded_public_id}'
+    )
+
+
+def responsive_image_srcset(public_id, widths):
+    sources = [
+        (cloudinary_image_url(public_id, width), width)
+        for width in widths
+    ]
+    return ', '.join(f'{url} {width}w' for url, width in sources if url) or None
+
+
+def cloudinary_upload_signature(folder, public_id, timestamp):
+    _, api_key, api_secret = cloudinary_credentials()
+    if not api_key or not api_secret:
+        raise RuntimeError('Cloudinary API credentials are not configured.')
+    params = {
+        'folder': folder,
+        'public_id': public_id,
+        'timestamp': str(timestamp),
+    }
+    signature_base = '&'.join(f'{key}={params[key]}' for key in sorted(params))
+    signature = hashlib.sha1(f'{signature_base}{api_secret}'.encode('utf-8')).hexdigest()
+    return api_key, signature
+
+
+def valid_cloudinary_asset(asset, folder):
+    if not isinstance(asset, dict):
+        return False
+    public_id = asset.get('public_id', '')
+    secure_url = asset.get('secure_url', '')
+    cloud_name, _, _ = cloudinary_credentials()
+    expected_prefix = f'job_s/{folder}/'
+    if not re.fullmatch(re.escape(expected_prefix) + r'[a-f0-9]{32}', public_id):
+        return False
+    parsed_url = urlsplit(secure_url)
+    return (
+        parsed_url.scheme == 'https'
+        and parsed_url.netloc == 'res.cloudinary.com'
+        and parsed_url.path.startswith(f'/{cloud_name}/image/upload/')
+        and f'/{public_id}' in parsed_url.path
+    )
+
+
+def add_cloudinary_portfolio_images(worker_id, assets):
+    if not isinstance(assets, list):
+        raise ValueError('Uploaded portfolio image references are invalid.')
+    added_images = []
+    for asset in assets:
+        if not valid_cloudinary_asset(asset, 'portfolio'):
+            raise ValueError('A portfolio image reference is invalid. Please upload it again.')
+        public_id = asset['public_id']
+        image = PortfolioImage(
+            worker_id=worker_id,
+            filename=f'{uuid.uuid4().hex}.webp',
+            cloudinary_public_id=public_id,
+            cloudinary_url=asset['secure_url'],
+        )
+        db.session.add(image)
+        added_images.append(image)
+    return added_images
+
+
+def add_cloudinary_video_thumbnails(video_items, thumbnails):
+    if not isinstance(thumbnails, list):
+        raise ValueError('Uploaded video thumbnail references are invalid.')
+    for thumbnail in thumbnails:
+        if not isinstance(thumbnail, dict):
+            raise ValueError('An uploaded video thumbnail reference is invalid.')
+        index = thumbnail.get('index')
+        asset = {
+            'public_id': thumbnail.get('public_id'),
+            'secure_url': thumbnail.get('secure_url'),
+        }
+        if (
+            not isinstance(index, int)
+            or index < 0
+            or index >= len(video_items)
+            or video_items[index].file_type != 'video'
+            or not valid_cloudinary_asset(asset, 'portfolio')
+        ):
+            raise ValueError('A video thumbnail reference is invalid. Please upload it again.')
+        video_items[index].thumbnail_cloudinary_public_id = asset['public_id']
+        video_items[index].thumbnail_cloudinary_url = asset['secure_url']
+
+
+def parse_cloudinary_assets(field_name):
+    raw_assets = request.form.get(field_name, '[]')
+    try:
+        assets = json.loads(raw_assets)
+    except ValueError as error:
+        raise ValueError('Uploaded image references are invalid. Please upload them again.') from error
+    if not isinstance(assets, list):
+        raise ValueError('Uploaded image references are invalid.')
+    return assets
+
+
+def uploaded_cloudinary_photo():
+    raw_asset = request.form.get('cloudinary_photo', '').strip()
+    if not raw_asset:
+        return None, None
+    try:
+        asset = json.loads(raw_asset)
+    except ValueError as error:
+        raise ValueError('The profile photo reference is invalid. Please upload it again.') from error
+    if not valid_cloudinary_asset(asset, 'artisans'):
+        raise ValueError('The profile photo reference is invalid. Please upload it again.')
+    return asset['public_id'], asset['secure_url']
+
+
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXT
 
@@ -399,6 +586,18 @@ def add_worker():
                 selected_availability=request.form.getlist('availability'),
             ), 400
 
+        try:
+            photo_cloudinary_public_id, photo_cloudinary_url = uploaded_cloudinary_photo()
+            cloudinary_portfolio_images = parse_cloudinary_assets('cloudinary_portfolio_images')
+            cloudinary_video_thumbnails = parse_cloudinary_assets('cloudinary_video_thumbnails')
+        except ValueError as error:
+            flash(str(error), 'error')
+            return render_template(
+                'admin/worker_form.html',
+                worker=None,
+                trades=TRADES,
+                selected_availability=request.form.getlist('availability'),
+            ), 400
         photo_filename = save_upload(request.files.get('photo'), WORKER_PHOTO_DIR)
 
         worker = Worker(
@@ -412,16 +611,34 @@ def add_worker():
             availability=json.dumps(request.form.getlist('availability')),
             status=request.form.get('status', 'Available'),
             photo_filename=photo_filename,
+            photo_cloudinary_public_id=photo_cloudinary_public_id,
+            photo_cloudinary_url=photo_cloudinary_url,
         )
         db.session.add(worker)
         db.session.flush()  # get worker.id before commit
 
+        video_items = []
         for index, uploaded_file in enumerate(request.files.getlist('portfolio_images')):
-            save_portfolio_item(
+            item = save_portfolio_item(
                 worker.id,
                 uploaded_file,
                 request.files.get(f'portfolio_thumbnail_{index}'),
             )
+            if item and item.file_type == 'video':
+                video_items.append(item)
+
+        try:
+            add_cloudinary_portfolio_images(worker.id, cloudinary_portfolio_images)
+            add_cloudinary_video_thumbnails(video_items, cloudinary_video_thumbnails)
+        except ValueError as error:
+            db.session.rollback()
+            flash(str(error), 'error')
+            return render_template(
+                'admin/worker_form.html',
+                worker=None,
+                trades=TRADES,
+                selected_availability=request.form.getlist('availability'),
+            ), 400
 
         db.session.commit()
         flash(f"{worker.name} was added to the roster.", "success")
@@ -467,17 +684,49 @@ def edit_worker(worker_id):
             caption = request.form.get(f'portfolio_caption_{image.id}', '').strip()
             image.caption = caption or None
 
+        try:
+            photo_cloudinary_public_id, photo_cloudinary_url = uploaded_cloudinary_photo()
+            cloudinary_portfolio_images = parse_cloudinary_assets('cloudinary_portfolio_images')
+            cloudinary_video_thumbnails = parse_cloudinary_assets('cloudinary_video_thumbnails')
+        except ValueError as error:
+            flash(str(error), 'error')
+            return render_template(
+                'admin/worker_form.html',
+                worker=worker,
+                trades=TRADES,
+                selected_availability=request.form.getlist('availability'),
+            ), 400
         new_photo = save_upload(request.files.get('photo'), WORKER_PHOTO_DIR)
-        if new_photo:
-            delete_file(WORKER_PHOTO_DIR, worker.photo_filename)
+        if photo_cloudinary_public_id:
+            worker.photo_cloudinary_public_id = photo_cloudinary_public_id
+            worker.photo_cloudinary_url = photo_cloudinary_url
+        elif new_photo:
             worker.photo_filename = new_photo
+            worker.photo_cloudinary_public_id = None
+            worker.photo_cloudinary_url = None
 
+        video_items = []
         for index, uploaded_file in enumerate(request.files.getlist('portfolio_images')):
-            save_portfolio_item(
+            item = save_portfolio_item(
                 worker.id,
                 uploaded_file,
                 request.files.get(f'portfolio_thumbnail_{index}'),
             )
+            if item and item.file_type == 'video':
+                video_items.append(item)
+
+        try:
+            add_cloudinary_portfolio_images(worker.id, cloudinary_portfolio_images)
+            add_cloudinary_video_thumbnails(video_items, cloudinary_video_thumbnails)
+        except ValueError as error:
+            db.session.rollback()
+            flash(str(error), 'error')
+            return render_template(
+                'admin/worker_form.html',
+                worker=worker,
+                trades=TRADES,
+                selected_availability=request.form.getlist('availability'),
+            ), 400
 
         db.session.commit()
         flash(f"{worker.name}'s profile was updated.", "success")
@@ -490,10 +739,13 @@ def edit_worker(worker_id):
 @app.route('/admin/workers/<int:worker_id>/delete', methods=['POST'])
 def delete_worker(worker_id):
     worker = db.get_or_404(Worker, worker_id)
-    delete_file(WORKER_PHOTO_DIR, worker.photo_filename)
+    if not worker.photo_cloudinary_public_id:
+        delete_file(WORKER_PHOTO_DIR, worker.photo_filename)
     for img in worker.portfolio_images:
-        delete_file(PORTFOLIO_DIR, img.filename)
-        delete_file(PORTFOLIO_DIR, img.thumbnail_filename)
+        if not img.cloudinary_public_id:
+            delete_file(PORTFOLIO_DIR, img.filename)
+        if not img.thumbnail_cloudinary_public_id:
+            delete_file(PORTFOLIO_DIR, img.thumbnail_filename)
     name = worker.name
     db.session.delete(worker)
     db.session.commit()
@@ -505,8 +757,10 @@ def delete_worker(worker_id):
 def delete_portfolio_image(image_id):
     image = db.get_or_404(PortfolioImage, image_id)
     worker_id = image.worker_id
-    delete_file(PORTFOLIO_DIR, image.filename)
-    delete_file(PORTFOLIO_DIR, image.thumbnail_filename)
+    if not image.cloudinary_public_id:
+        delete_file(PORTFOLIO_DIR, image.filename)
+    if not image.thumbnail_cloudinary_public_id:
+        delete_file(PORTFOLIO_DIR, image.thumbnail_filename)
     db.session.delete(image)
     db.session.commit()
     flash("Portfolio photo removed.", "success")
@@ -529,11 +783,23 @@ def upload_portfolio_thumbnail(image_id):
     image = db.get_or_404(PortfolioImage, image_id)
     if image.file_type != 'video':
         return jsonify({'error': 'Thumbnails can only be added to videos.'}), 400
+    if request.is_json:
+        asset = request.get_json(silent=True) or {}
+        if not valid_cloudinary_asset(asset, 'portfolio'):
+            return jsonify({'error': 'Upload a valid Cloudinary thumbnail.'}), 400
+        image.thumbnail_cloudinary_public_id = asset['public_id']
+        image.thumbnail_cloudinary_url = asset['secure_url']
+        db.session.commit()
+        return jsonify({'thumbnail_url': image.thumbnail_url})
+
     thumbnail = save_portfolio_thumbnail(request.files.get('thumbnail'))
     if not thumbnail:
         return jsonify({'error': 'Upload a JPEG, PNG, or WebP thumbnail.'}), 400
-    delete_file(PORTFOLIO_DIR, image.thumbnail_filename)
+    if not image.thumbnail_cloudinary_public_id:
+        delete_file(PORTFOLIO_DIR, image.thumbnail_filename)
     image.thumbnail_filename = thumbnail
+    image.thumbnail_cloudinary_public_id = None
+    image.thumbnail_cloudinary_url = None
     db.session.commit()
     return jsonify({'thumbnail_url': image.thumbnail_url})
 
@@ -542,7 +808,8 @@ def upload_portfolio_thumbnail(image_id):
 def upload_portfolio_items(worker_id):
     worker = db.get_or_404(Worker, worker_id)
     files = request.files.getlist('files')
-    created = []
+    created_items = []
+    video_items = []
     for index, f in enumerate(files):
         item = save_portfolio_item(
             worker.id,
@@ -550,19 +817,64 @@ def upload_portfolio_items(worker_id):
             request.files.get(f'thumbnail_{index}'),
         )
         if item:
-            db.session.flush()
-            created.append({
-                'id': item.id,
-                'url': item.url,
-                'thumbnail_url': item.thumbnail_url,
-                'type': item.file_type,
-                'mime_type': item.mime_type,
-                'caption': item.caption or '',
-            })
-    if files and not created:
+            created_items.append(item)
+            if item.file_type == 'video':
+                video_items.append(item)
+    if files and not created_items:
         return jsonify({'error': 'No supported images or videos were uploaded.'}), 400
+    try:
+        cloudinary_images = request.get_json(silent=True) or {}
+        if not cloudinary_images:
+            raw_images = request.form.get('cloudinary_images', '{}')
+            cloudinary_images = json.loads(raw_images)
+        raw_thumbnails = request.form.get('cloudinary_video_thumbnails', '[]')
+        cloudinary_video_thumbnails = json.loads(raw_thumbnails)
+        if not isinstance(cloudinary_images, dict):
+            raise ValueError('Uploaded portfolio image references are invalid.')
+        remote_items = add_cloudinary_portfolio_images(worker.id, cloudinary_images.get('images', []))
+        add_cloudinary_video_thumbnails(video_items, cloudinary_video_thumbnails)
+    except ValueError as error:
+        db.session.rollback()
+        return jsonify({'error': str(error)}), 400
     db.session.commit()
+    created_items.extend(remote_items)
+    created = [
+        {
+            'id': item.id,
+            'url': item.url,
+            'thumbnail_url': item.thumbnail_url,
+            'srcset': item.srcset,
+            'type': item.file_type,
+            'mime_type': item.mime_type,
+            'caption': item.caption or '',
+        }
+        for item in created_items
+    ]
     return jsonify({'items': created})
+
+
+@app.route('/admin/cloudinary-signature', methods=['POST'])
+def create_cloudinary_signature():
+    if not cloudinary_is_configured():
+        return jsonify({'error': 'Cloudinary is not configured on the server.'}), 503
+    payload = request.get_json(silent=True, force=True) or {}
+    kind = payload.get('kind')
+    folders = {'artisan': 'artisans', 'portfolio': 'portfolio'}
+    if kind not in folders:
+        return jsonify({'error': 'Unsupported image upload type.'}), 400
+    cloud_name, _, _ = cloudinary_credentials()
+    folder = f"job_s/{folders[kind]}"
+    public_id = uuid.uuid4().hex
+    timestamp = int(time.time())
+    api_key, signature = cloudinary_upload_signature(folder, public_id, timestamp)
+    return jsonify({
+        'api_key': api_key,
+        'cloud_name': cloud_name,
+        'folder': folder,
+        'public_id': public_id,
+        'signature': signature,
+        'timestamp': timestamp,
+    })
 
 
 @app.route('/admin/booking/<int:booking_id>/confirm', methods=['POST'])
@@ -585,6 +897,7 @@ def worker_portfolio_json(worker_id):
             {
                 'url': img.url,
                 'thumbnail_url': img.thumbnail_url,
+                'srcset': img.srcset,
                 'caption': img.caption,
                 'type': img.file_type,
                 'mime_type': img.mime_type,
@@ -607,6 +920,12 @@ def ensure_worker_columns():
         db.session.execute(text("UPDATE workers SET hourly_rate = 0 WHERE hourly_rate IS NULL"))
         if 'availability' not in columns:
             db.session.execute(text("ALTER TABLE workers ADD COLUMN availability TEXT"))
+        if 'photo_cloudinary_public_id' not in columns:
+            db.session.execute(
+                text("ALTER TABLE workers ADD COLUMN photo_cloudinary_public_id VARCHAR(255)")
+            )
+        if 'photo_cloudinary_url' not in columns:
+            db.session.execute(text("ALTER TABLE workers ADD COLUMN photo_cloudinary_url TEXT"))
         db.session.commit()
 
 
@@ -619,6 +938,20 @@ def ensure_portfolio_columns():
         if 'thumbnail_filename' not in columns:
             db.session.execute(
                 text("ALTER TABLE portfolio_images ADD COLUMN thumbnail_filename VARCHAR(255)")
+            )
+        if 'cloudinary_public_id' not in columns:
+            db.session.execute(
+                text("ALTER TABLE portfolio_images ADD COLUMN cloudinary_public_id VARCHAR(255)")
+            )
+        if 'cloudinary_url' not in columns:
+            db.session.execute(text("ALTER TABLE portfolio_images ADD COLUMN cloudinary_url TEXT"))
+        if 'thumbnail_cloudinary_public_id' not in columns:
+            db.session.execute(
+                text("ALTER TABLE portfolio_images ADD COLUMN thumbnail_cloudinary_public_id VARCHAR(255)")
+            )
+        if 'thumbnail_cloudinary_url' not in columns:
+            db.session.execute(
+                text("ALTER TABLE portfolio_images ADD COLUMN thumbnail_cloudinary_url TEXT")
             )
         db.session.commit()
 

@@ -27,7 +27,8 @@
     <div class="profile-hero">
       <div class="profile-photo-wrap">
         {% if worker.photo_url %}
-          <img src="{{ worker.photo_url }}" alt="{{ worker.name }}">
+          <img src="{{ worker.photo_url }}" {% if worker.photo_srcset %}srcset="{{ worker.photo_srcset }}" sizes="(max-width: 720px) 90vw, 420px"{% endif %}
+               alt="{{ worker.name }}" fetchpriority="high" loading="eager" decoding="async">
         {% else %}
           <div class="pro-avatar-fallback">{{ worker.initials }}</div>
         {% endif %}
@@ -79,13 +80,14 @@
               {% if item.file_type == 'video' %}
                 <span class="video-preview" aria-hidden="true">
                   {% if item.thumbnail_url %}
-                  <img src="{{ item.thumbnail_url }}" alt="">
+                  <img src="{{ item.thumbnail_url }}" alt="" loading="lazy" decoding="async">
                   {% endif %}
                   <span class="video-preview-play">▶</span>
                 </span>
                 <span class="media-badge">Video</span>
               {% else %}
-                <img src="{{ item.url }}" alt="{{ item.caption or 'Portfolio photo' }}">
+                <img src="{{ item.card_url }}" {% if item.srcset %}srcset="{{ item.srcset }}" sizes="(max-width: 640px) 80vw, 320px"{% endif %}
+                     alt="{{ item.caption or 'Portfolio photo' }}" loading="lazy" decoding="async">
                 <span class="media-badge media-badge-image">View</span>
               {% endif %}
             </button>
@@ -155,7 +157,7 @@
           } else {
             content.innerHTML = `
               <div class="portfolio-lightbox-media-wrap">
-                <img src="${url}" alt="${caption}" class="portfolio-lightbox-media">
+                <img src="${url}" alt="${caption}" class="portfolio-lightbox-media" loading="eager" decoding="async">
               </div>
               <p class="portfolio-lightbox-caption">${caption}</p>
             `;
