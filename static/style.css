@@ -237,7 +237,7 @@ header.site-head {
   position: relative; width: 100%; aspect-ratio: 4 / 3; margin: 0;
   overflow: hidden; background: #e2e8f0;
 }
-.pro-photo-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pro-photo-wrap img { width: 100%; height: 100%; object-fit: contain; object-position: center; display: block; }
 .pro-avatar-fallback {
   width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
   background: linear-gradient(135deg, #dbe6fd, #c3d4fb);
@@ -278,7 +278,7 @@ header.site-head {
 
 .portfolio-strip { display: flex; gap: 0.4rem; margin-bottom: 1.1rem; flex-wrap: wrap; }
 .portfolio-strip img {
-  width: 46px; height: 46px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line);
+  width: 46px; height: 46px; object-fit: contain; object-position: center; background: #e2e8f0; border-radius: 8px; border: 1px solid var(--line);
 }
 .portfolio-strip .more {
   width: 46px; height: 46px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
@@ -360,7 +360,7 @@ header.site-head {
 }
 .portfolio-media-card img,
 .portfolio-media-card video {
-  width: 100%; height: 150px; border-radius: 8px; object-fit: cover; background: #000;
+  width: 100%; height: 150px; border-radius: 8px; object-fit: contain; object-position: center; background: #000;
 }
 .portfolio-caption { font-size: 0.78rem; color: var(--muted); line-height: 1.45; padding: 0 0.2rem 0.2rem; }
 
@@ -376,7 +376,7 @@ header.site-head {
   width: 100%; aspect-ratio: 1 / 1; border-radius: var(--radius);
   overflow: hidden; background: #e2e8f0;
 }
-.profile-photo-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.profile-photo-wrap img { width: 100%; height: 100%; object-fit: contain; object-position: center; display: block; }
 
 .profile-details { display: flex; flex-direction: column; align-items: flex-start; }
 .profile-details h2 { font-size: 1.9rem; font-weight: 800; letter-spacing: -0.025em; margin: 0.25rem 0 0.15rem; }
@@ -408,14 +408,14 @@ header.site-head {
 .portfolio-item:hover, .portfolio-item:focus-visible {
   transform: translateY(-2px); box-shadow: var(--shadow-lg);
 }
-.portfolio-item img, .portfolio-item video { display: block; width: 100%; height: 100%; object-fit: cover; }
+.portfolio-item img, .portfolio-item video { display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; background: #0f172a; }
 .video-preview {
   position: relative; display: flex; width: 100%; height: 100%;
   align-items: center; justify-content: center; overflow: hidden;
   background: linear-gradient(135deg, #334155, #0f172a);
 }
 .video-preview > img {
-  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: center;
 }
 .video-preview-play {
   position: relative; display: grid; width: 42px; height: 42px; place-items: center;
@@ -567,7 +567,7 @@ table.ledger td.empty { text-align: center; color: var(--muted); padding: 2.5rem
 .thumb-item { position: relative; width: 120px; }
 .thumb-item img,
 .thumb-video {
-  width: 100%; height: 100px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); display: block;
+  width: 100%; height: 100px; object-fit: contain; object-position: center; background: #0f172a; border-radius: 10px; border: 1px solid var(--line); display: block;
 }
 .thumb-video { background: #000; }
 .video-thumb {
@@ -576,7 +576,7 @@ table.ledger td.empty { text-align: center; color: var(--muted); padding: 2.5rem
   color: #fff; font-size: 0.65rem; display: flex;
   align-items: center; justify-content: center; font-weight: 600;
 }
-.video-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.video-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: center; background: #0f172a; }
 .video-thumb span { position: relative; padding: 0.1rem 0.25rem; border-radius: 4px; background: rgba(15, 23, 42, 0.68); }
 .portfolio-video {
   width: 100%; height: 160px; border-radius: 0; object-fit: cover; background: #000; display: block;
