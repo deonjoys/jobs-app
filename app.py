@@ -24,8 +24,11 @@ if IS_PRODUCTION and not ADMIN_PASSWORD:
 app.secret_key = SECRET_KEY or 'jobs_secret_key'
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+UPLOAD_DIR = os.getenv('UPLOAD_DIR')
+if IS_PRODUCTION and os.getenv('RENDER') == 'true' and not UPLOAD_DIR:
+    raise RuntimeError('Set UPLOAD_DIR=/var/data/uploads in the Render environment.')
 UPLOAD_ROOT = (
-    os.getenv('UPLOAD_DIR')
+    UPLOAD_DIR
     or (
         os.path.join('/tmp', 'jobs-app-uploads')
         if IS_VERCEL
@@ -42,6 +45,8 @@ DB_NAME = os.getenv('DB_NAME', 'jobs_db')
 DEFAULT_DB_URI = os.getenv('DATABASE_URL') or os.getenv('DB_URL')
 if IS_PRODUCTION and not DEFAULT_DB_URI:
     raise RuntimeError('Set DATABASE_URL to a hosted database connection string.')
+if IS_PRODUCTION and DEFAULT_DB_URI and DEFAULT_DB_URI.startswith('sqlite'):
+    raise RuntimeError('Production must use PostgreSQL; SQLite data is not persistent on Render.')
 if not DEFAULT_DB_URI:
     if any(os.getenv(key) for key in ('DB_USER', 'DB_PASS', 'DB_HOST', 'DB_PORT', 'DB_NAME')):
         DEFAULT_DB_URI = f"postgresql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
@@ -54,7 +59,16 @@ elif DEFAULT_DB_URI.startswith('postgresql://'):
 
 app.config['SQLALCHEMY_DATABASE_URI'] = DEFAULT_DB_URI
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
+    'pool_pre_ping': True,
+}
+if not DEFAULT_DB_URI.startswith('sqlite'):
+    app.config['SQLALCHEMY_ENGINE_OPTIONS'].update({
+        'pool_size': 3,
+        'max_overflow': 2,
+        'pool_timeout': 10,
+        'pool_recycle': 300,
+    })
 if DEFAULT_DB_URI.startswith('sqlite'):
     app.config['SQLALCHEMY_ENGINE_OPTIONS'].update(
         {'connect_args': {'check_same_thread': False}}
@@ -92,7 +106,7 @@ VIDEO_MIME_TYPES = {
 }
 app.config['MAX_CONTENT_LENGTH'] = 90 * 1024 * 1024  # Leave room under common 100MB host limits
 
-TRADES = ['Electrician','Mason', 'Plumber', 'Painter', 'Carpenter', 'Interior Decorator', 'AC Installer']
+DEFAULT_TRADES = ['Electrician', 'Mason', 'Plumber', 'Painter', 'Carpenter', 'Interior Decorator', 'AC Installer']
 AVAILABILITY_LABELS = {
     'Small jobs': 'Quick job',
     'Big contracts': 'Full contract',
@@ -108,6 +122,13 @@ def inject_user_context():
         'is_admin': session.get('is_admin', False),
         'cloudinary_cloud_name': cloud_name if cloudinary_is_configured() else None,
     }
+
+
+@app.after_request
+def set_media_cache_headers(response):
+    if request.path.startswith('/static/') or request.path.startswith('/uploads/'):
+        response.headers.setdefault('Cache-Control', 'public, max-age=3600')
+    return response
 
 
 @app.before_request
@@ -243,6 +264,12 @@ class AdminConfig(db.Model):
     __tablename__ = 'admin_config'
     id = db.Column(db.Integer, primary_key=True)
     password_hash = db.Column(db.String(255), nullable=False)
+
+
+class Trade(db.Model):
+    __tablename__ = 'trades'
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(50), nullable=False, unique=True)
 
 
 class Booking(db.Model):
@@ -465,7 +492,7 @@ def client_home():
         workers=workers,
         selected_trade=trade_filter,
         search_query=search_query,
-        trades=TRADES,
+        trades=get_trades(),
     )
 
 
@@ -505,6 +532,17 @@ def worker_profile(worker_id):
 
 
 # ---------- Admin routes ----------
+def get_trades():
+    trades = [trade.name for trade in Trade.query.order_by(Trade.name).all()]
+    return trades or list(DEFAULT_TRADES)
+
+
+def ensure_default_trades():
+    if Trade.query.count() == 0:
+        db.session.add_all(Trade(name=name) for name in DEFAULT_TRADES)
+        db.session.commit()
+
+
 def get_admin_config():
     config = AdminConfig.query.first()
     if not config:
@@ -560,7 +598,48 @@ def admin_logout():
 def admin_dashboard():
     workers = Worker.query.order_by(Worker.id.desc()).all()
     bookings = Booking.query.order_by(Booking.id.desc()).all()
-    return render_template('admin/dashboard.html', workers=workers, bookings=bookings)
+    trade_records = Trade.query.order_by(Trade.name).all()
+    if not trade_records:
+        trade_records = [Trade(name=name) for name in DEFAULT_TRADES]
+    return render_template(
+        'admin/dashboard.html',
+        workers=workers,
+        bookings=bookings,
+        trades=get_trades(),
+        trade_records=trade_records,
+    )
+
+
+@app.route('/admin/trades/add', methods=['POST'])
+def add_trade():
+    name = request.form.get('name', '').strip()
+    if not name:
+        flash('Enter a trade name.', 'error')
+        return redirect(url_for('admin_dashboard'))
+
+    existing = Trade.query.filter(db.func.lower(Trade.name) == name.lower()).first()
+    if existing:
+        flash(f'{existing.name} already exists.', 'error')
+        return redirect(url_for('admin_dashboard'))
+
+    db.session.add(Trade(name=name[:50]))
+    db.session.commit()
+    flash(f'{name[:50]} was added.', 'success')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/trades/<int:trade_id>/delete', methods=['POST'])
+def delete_trade(trade_id):
+    trade = db.get_or_404(Trade, trade_id)
+    if Worker.query.filter_by(trade=trade.name).first():
+        flash(f'{trade.name} is assigned to a worker and cannot be removed.', 'error')
+        return redirect(url_for('admin_dashboard'))
+
+    name = trade.name
+    db.session.delete(trade)
+    db.session.commit()
+    flash(f'{name} was removed.', 'success')
+    return redirect(url_for('admin_dashboard'))
 
 
 @app.route('/admin/workers/new', methods=['GET', 'POST'])
@@ -572,7 +651,7 @@ def add_worker():
         phone = request.form.get('phone', '').strip()
         if (
             not name
-            or trade not in TRADES
+            or trade not in get_trades()
             or not phone
             or experience_years is None
             or experience_years < 0
@@ -582,7 +661,7 @@ def add_worker():
             return render_template(
                 'admin/worker_form.html',
                 worker=None,
-                trades=TRADES,
+                trades=get_trades(),
                 selected_availability=request.form.getlist('availability'),
             ), 400
 
@@ -595,7 +674,7 @@ def add_worker():
             return render_template(
                 'admin/worker_form.html',
                 worker=None,
-                trades=TRADES,
+                trades=get_trades(),
                 selected_availability=request.form.getlist('availability'),
             ), 400
         photo_filename = save_upload(request.files.get('photo'), WORKER_PHOTO_DIR)
@@ -636,7 +715,7 @@ def add_worker():
             return render_template(
                 'admin/worker_form.html',
                 worker=None,
-                trades=TRADES,
+                trades=get_trades(),
                 selected_availability=request.form.getlist('availability'),
             ), 400
 
@@ -644,7 +723,7 @@ def add_worker():
         flash(f"{worker.name} was added to the roster.", "success")
         return redirect(url_for('admin_dashboard'))
 
-    return render_template('admin/worker_form.html', worker=None, trades=TRADES, selected_availability=[])
+    return render_template('admin/worker_form.html', worker=None, trades=get_trades(), selected_availability=[])
 
 
 @app.route('/admin/workers/<int:worker_id>/edit', methods=['GET', 'POST'])
@@ -656,9 +735,12 @@ def edit_worker(worker_id):
         name = request.form.get('name', '').strip()
         trade = request.form.get('trade', '').strip()
         phone = request.form.get('phone', '').strip()
+        worker_trades = get_trades()
+        if worker.trade not in worker_trades:
+            worker_trades = sorted(worker_trades + [worker.trade], key=str.lower)
         if (
             not name
-            or trade not in TRADES
+            or trade not in worker_trades
             or not phone
             or experience_years is None
             or experience_years < 0
@@ -668,7 +750,7 @@ def edit_worker(worker_id):
             return render_template(
                 'admin/worker_form.html',
                 worker=worker,
-                trades=TRADES,
+                trades=worker_trades,
                 selected_availability=request.form.getlist('availability'),
             ), 400
 
@@ -693,7 +775,7 @@ def edit_worker(worker_id):
             return render_template(
                 'admin/worker_form.html',
                 worker=worker,
-                trades=TRADES,
+                trades=worker_trades,
                 selected_availability=request.form.getlist('availability'),
             ), 400
         new_photo = save_upload(request.files.get('photo'), WORKER_PHOTO_DIR)
@@ -724,7 +806,7 @@ def edit_worker(worker_id):
             return render_template(
                 'admin/worker_form.html',
                 worker=worker,
-                trades=TRADES,
+                trades=worker_trades,
                 selected_availability=request.form.getlist('availability'),
             ), 400
 
@@ -733,7 +815,10 @@ def edit_worker(worker_id):
         return redirect(url_for('admin_dashboard'))
 
     selected_availability = worker.availability_list
-    return render_template('admin/worker_form.html', worker=worker, trades=TRADES, selected_availability=selected_availability)
+    worker_trades = get_trades()
+    if worker.trade not in worker_trades:
+        worker_trades = sorted(worker_trades + [worker.trade], key=str.lower)
+    return render_template('admin/worker_form.html', worker=worker, trades=worker_trades, selected_availability=selected_availability)
 
 
 @app.route('/admin/workers/<int:worker_id>/delete', methods=['POST'])
@@ -961,6 +1046,7 @@ def init_db():
         db.create_all()
         ensure_worker_columns()
         ensure_portfolio_columns()
+        ensure_default_trades()
         get_admin_config()
 
 

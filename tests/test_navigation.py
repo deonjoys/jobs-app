@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from app import app, db, Booking, Worker, PortfolioImage
+from app import app, db, Booking, Worker, PortfolioImage, Trade
 import app as app_module
 import scripts.migrate_images_to_cloudinary as migration_module
 
@@ -405,6 +405,39 @@ def test_invalid_worker_form_returns_validation_error_instead_of_500():
             },
         )
         assert response.status_code == 400
+
+
+def test_admin_can_add_custom_trade_and_use_it_for_worker():
+    app.config['TESTING'] = True
+    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///:memory:'
+
+    with app.test_client() as client:
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+
+        with client.session_transaction() as session:
+            session['is_admin'] = True
+
+        response = client.post('/admin/trades/add', data={'name': 'Roofer'}, follow_redirects=True)
+        assert response.status_code == 200
+        assert b'Roofer was added' in response.data
+
+        response = client.post(
+            '/admin/workers/new',
+            data={
+                'name': 'Roof Expert',
+                'trade': 'Roofer',
+                'phone': '0200000001',
+                'experience_years': '4',
+            },
+            follow_redirects=True,
+        )
+        assert response.status_code == 200
+
+        with app.app_context():
+            assert Trade.query.filter_by(name='Roofer').count() == 1
+            assert Worker.query.filter_by(trade='Roofer').count() == 1
 
 
 def test_cloudinary_worker_images_are_stored_and_delivered_responsively(monkeypatch):

@@ -42,6 +42,31 @@
   {% endwith %}
 
   <div class="admin-topbar">
+    <h2>Manage trades</h2>
+  </div>
+  <div class="panel" style="margin-top:0;">
+    <form action="{{ url_for('add_trade') }}" method="POST" style="display:flex; gap:0.75rem; align-items:end;">
+      <div class="field" style="flex:1; margin-bottom:0;">
+        <label for="trade-name">New trade</label>
+        <input id="trade-name" type="text" name="name" maxlength="50" placeholder="e.g. Roofer" required>
+      </div>
+      <button type="submit" class="btn-solid" style="border:0; margin-bottom:0.1rem;">Add trade</button>
+    </form>
+    <div style="display:flex; flex-wrap:wrap; gap:0.5rem; margin-top:1rem;">
+      {% for trade in trade_records %}
+        <span style="display:inline-flex; align-items:center; gap:0.35rem; border:1px solid var(--line); border-radius:999px; padding:0.25rem 0.25rem 0.25rem 0.75rem; background:var(--surface);">
+          {{ trade.name }}
+          {% if trade.id %}
+          <form action="{{ url_for('delete_trade', trade_id=trade.id) }}" method="POST" onsubmit="return confirm('Remove {{ trade.name|e }} from the trade list?');">
+            <button type="submit" class="icon-btn danger" title="Delete {{ trade.name|e }}" style="width:28px;height:28px;">×</button>
+          </form>
+          {% endif %}
+        </span>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="admin-topbar" style="margin-top:1.25rem;">
     <h2>Worker roster ({{ workers|length }})</h2>
     <div class="admin-actions">
       <a href="{{ url_for('change_password') }}" class="btn-ghost">Change password</a>

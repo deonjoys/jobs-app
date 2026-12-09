@@ -4,7 +4,8 @@ services:
     runtime: python
     plan: starter
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn --bind 0.0.0.0:$PORT app:app
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --worker-class gthread --preload --timeout 120 --graceful-timeout 30 --keep-alive 5 --max-requests 500 --max-requests-jitter 50 app:app
+    healthCheckPath: /
     disk:
       name: jobs-app-uploads
       mountPath: /var/data
@@ -24,6 +25,8 @@ services:
         generateValue: true
       - key: UPLOAD_DIR
         value: /var/data/uploads
+      - key: RENDER
+        value: true
 
 databases:
   - name: jobs-app-db
